@@ -49,54 +49,85 @@ jobs:
           @'
           param([string]$Mode,[string]$Destination)
           $ErrorActionPreference = 'Stop'
-          Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
-          $root = [System.Windows.Automation.AutomationElement]::RootElement
-          $children = [System.Windows.Automation.TreeScope]::Children
-          $desc = [System.Windows.Automation.TreeScope]::Descendants
-          $any = [System.Windows.Automation.Condition]::TrueCondition
-          $inv = [System.Windows.Automation.InvokePattern]::Pattern
-          $val = [System.Windows.Automation.ValuePattern]::Pattern
-          $button = [System.Windows.Automation.ControlType]::Button
-          $edit = [System.Windows.Automation.ControlType]::Edit
-          $windowName = if ($Mode -eq 'save') { 'Save the Artist Drop installer|^Save As$' } else { 'Artist Drop.*(Setup|Beta)' }
-          $deadline = [DateTime]::UtcNow.AddSeconds(90)
+          Add-Type -TypeDefinition @"
+          using System;
+          using System.Collections.Generic;
+          using System.Runtime.InteropServices;
+          using System.Text;
+          public static class Win {
+            public delegate bool Callback(IntPtr hwnd, IntPtr data);
+            [DllImport("user32.dll")] private static extern bool EnumWindows(Callback fn, IntPtr data);
+            [DllImport("user32.dll")] private static extern bool EnumChildWindows(IntPtr hwnd, Callback fn, IntPtr data);
+            [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
+            [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr hwnd);
+            [DllImport("user32.dll")] public static extern int GetDlgCtrlID(IntPtr hwnd);
+            [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetClassName(IntPtr hwnd, StringBuilder text, int size);
+            [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr SendMessageTimeout(IntPtr hwnd, uint msg, UIntPtr w, StringBuilder data, uint flags, uint timeout, out UIntPtr result);
+            [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr SendMessageTimeout(IntPtr hwnd, uint msg, UIntPtr w, string data, uint flags, uint timeout, out UIntPtr result);
+            [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
+            [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
+            public static IntPtr[] Enumerate(IntPtr parent) {
+              List<IntPtr> list=new List<IntPtr>();
+              Callback add=delegate(IntPtr hwnd, IntPtr data) { list.Add(hwnd); return true; };
+              if(parent==IntPtr.Zero) EnumWindows(add,IntPtr.Zero);
+              else EnumChildWindows(parent,add,IntPtr.Zero);
+              return list.ToArray();
+            }
+            public static string Caption(IntPtr hwnd) {
+              StringBuilder buf=new StringBuilder(512);
+              UIntPtr result;
+              SendMessageTimeout(hwnd,13,new UIntPtr(512),buf,2,200,out result);
+              return buf.ToString();
+            }
+            public static string Class(IntPtr hwnd) {
+              StringBuilder buf=new StringBuilder(128);
+              GetClassName(hwnd,buf,128);
+              return buf.ToString();
+            }
+            public static bool SetText(IntPtr hwnd,string value) {
+              UIntPtr result;
+              return SendMessageTimeout(hwnd,12,UIntPtr.Zero,value,2,1000,out result)!=IntPtr.Zero;
+            }
+          }
+          "@
+          $deadline = [DateTime]::UtcNow.AddSeconds(65)
           $once = @{}
+          $last = ''
           while ([DateTime]::UtcNow -lt $deadline) {
-            $w = $root.FindAll($children,$any) | Where-Object {
-              $_.Current.Name -match $windowName -and $_.Current.ClassName -eq '#32770'
-            } | Select-Object -First 1
-            if (-not $w) { Start-Sleep -Milliseconds 300; continue }
-            try {
-              $all = $w.FindAll($desc,$any)
-              $controls = @($all | Where-Object {
-                $_.Current.ControlType -eq $button -and $_.Current.IsEnabled -and -not $_.Current.IsOffscreen
+            $roots = @([Win]::Enumerate([IntPtr]::Zero) | Where-Object { [Win]::IsWindowVisible($_) })
+            $display = ($roots | ForEach-Object { "$( [Win]::Class($_) ):$( [Win]::Caption($_) )" }) -join ' | '
+            if ($display -ne $last) { Write-Host ("Visible windows: "+$display); $last=$display }
+            foreach ($w in $roots) {
+              $caption = [Win]::Caption($w)
+              if ($Mode -eq 'save' -and $caption -notmatch 'Save') { continue }
+              if ($Mode -eq 'setup' -and $caption -notmatch 'Artist Drop.*(Setup|Beta)') { continue }
+              $controls = @([Win]::Enumerate($w) | Where-Object {
+                [Win]::IsWindowVisible($_) -and [Win]::IsWindowEnabled($_)
               })
+              $buttons = @($controls | Where-Object { [Win]::Class($_) -eq 'Button' })
               if ($Mode -eq 'save') {
-                $name = $all | Where-Object {
-                  $_.Current.ControlType -eq $edit -and $_.Current.AutomationId -eq '1001'
-                } | Select-Object -First 1
-                if (-not $name) {
-                  $name = $all | Where-Object {
-                    $_.Current.ControlType -eq $edit -and $_.Current.Name -match '^File name:?$'
-                  } | Select-Object -First 1
-                }
-                $save = $controls | Where-Object { $_.Current.Name -match '^&?Save$' } | Select-Object -First 1
-                if ($name -and $save) {
-                  $name.GetCurrentPattern($val).SetValue($Destination)
-                  $save.GetCurrentPattern($inv).Invoke()
+                $save = $buttons | Where-Object { (([Win]::Caption($_) -replace '&','').Trim()) -eq 'Save' } | Select-Object -First 1
+                if ($save) {
+                  $entry = $controls | Where-Object { [Win]::Class($_) -eq 'Edit' -and [Win]::GetDlgCtrlID($_) -eq 1001 } | Select-Object -First 1
+                  if ($entry -and [Win]::SetText($entry,$Destination)) {
+                    Write-Host 'Set the full installer destination in the native save dialog.'
+                  } else {
+                    Write-Host 'Using the prefilled filename and default Downloads folder.'
+                  }
+                  [Win]::SetForegroundWindow($w) | Out-Null
+                  if (-not [Win]::PostMessage($save,245,[IntPtr]::Zero,[IntPtr]::Zero)) { throw 'Could not click Save.' }
                   Write-Host 'Clicked Save in the native installer download dialog.'
                   exit 0
                 }
               } else {
                 foreach ($action in @('Install','Next','Finish','Close')) {
-                  $control = $controls | Where-Object {
-                    ($_.Current.Name -replace '&','').Trim() -match ('^'+$action+'(?:\s*>+)?$')
+                  $control = $buttons | Where-Object {
+                    (([Win]::Caption($_) -replace '&','').Trim()) -match ('^'+$action+'(?:\s*>+)?$')
                   } | Select-Object -First 1
                   if ($control -and -not $once.ContainsKey($action)) {
-                    if ($action -in @('Finish','Close') -and -not $once.ContainsKey('Install')) {
-                      throw 'Setup offered Finish before an Install click.'
-                    }
-                    $control.GetCurrentPattern($inv).Invoke()
+                    if ($action -in @('Finish','Close') -and -not $once.ContainsKey('Install')) { throw 'Setup offered Finish before an Install click.' }
+                    [Win]::SetForegroundWindow($w) | Out-Null
+                    if (-not [Win]::PostMessage($control,245,[IntPtr]::Zero,[IntPtr]::Zero)) { throw "Could not click $action." }
                     $once[$action]=$true
                     Write-Host ('Clicked '+$action+' on the visible Setup wizard.')
                     if ($action -in @('Finish','Close')) { exit 0 }
@@ -104,15 +135,10 @@ jobs:
                   }
                 }
               }
-            } catch [System.Windows.Automation.ElementNotAvailableException] {}
-            Start-Sleep -Milliseconds 400
-          }
-          if ($w) {
-            $w.FindAll($desc,$any) | Select-Object -First 90 | ForEach-Object {
-              Write-Host ('UI '+$_.Current.ControlType.ProgrammaticName+' '+$_.Current.AutomationId+' '+$_.Current.Name)
             }
+            Start-Sleep -Milliseconds 350
           }
-          throw "Timed out automating the ${Mode} window."
+          throw "Timed out automating the ${Mode} window. Last seen: $last"
           '@ | Set-Content -LiteralPath $ui -Encoding utf8
           $script = Join-Path $testDir 'upgrade.mjs'
           @'
@@ -165,11 +191,17 @@ jobs:
               const r=await fetch(`http://127.0.0.1:${debugPort}/json/list`,{signal:AbortSignal.timeout(2000)});
               return (await r.json()).find(t=>t.url==='http://127.0.0.1:47822/');
             },'Desktop window');
-            const ws=new WebSocket(target.webSocketDebuggerUrl);
-            await once(ws,'open');
+            let ws;
+            async function connect(){
+              if(ws?.readyState===WebSocket.OPEN)return;
+              ws=new WebSocket(target.webSocketDebuggerUrl);
+              await once(ws,'open');
+            }
+            await connect();
             let id=0;
             async function evalJS(expression) {
-              const msgId=++id;
+              await connect();
+              const msgId=++id,socket=ws;
               return new Promise((resolve,reject)=>{
                 function receive(event){
                   const message=JSON.parse(event.data);
@@ -178,13 +210,13 @@ jobs:
                   if(message.error||message.result?.exceptionDetails)reject(new Error(JSON.stringify(message.error??message.result.exceptionDetails)));
                   else resolve(message.result.result.value);
                 }
-                function cleanup(){clearTimeout(timer);ws.removeEventListener('message',receive);}
-                const timer=setTimeout(()=>{cleanup();reject(new Error('Renderer command timed out'));},5000);
-                ws.addEventListener('message',receive);
-                ws.send(JSON.stringify({id:msgId,method:'Runtime.evaluate',params:{expression,returnByValue:true}}));
+                function cleanup(){clearTimeout(timer);socket.removeEventListener('message',receive);}
+                const timer=setTimeout(()=>{cleanup();socket.close();reject(new Error('Renderer command timed out'));},8000);
+                socket.addEventListener('message',receive);
+                socket.send(JSON.stringify({id:msgId,method:'Runtime.evaluate',params:{expression,returnByValue:true}}));
               });
             }
-            return {child,ws,evalJS};
+            return {child,close:()=>ws?.close(),evalJS};
           }
           async function automate(mode,filename='') {
             const script=join(temp,'artist-drop-qa','native-ui.ps1');
@@ -199,7 +231,7 @@ jobs:
             }
           }
           async function stop(session) {
-            session.ws.close();
+            session.close();
             if(session.child.exitCode!==null)return;
             execFileSync('taskkill.exe',['/PID',String(session.child.pid),'/T','/F'],{stdio:'pipe'});
             await poll(()=>session.child.exitCode!==null,'Application shutdown',15000);
@@ -209,6 +241,7 @@ jobs:
           assert.equal(guest.status,401,'Hosted DJ access must still require an invite');
           await guest.body?.cancel();
           const first=await launch();
+          console.log('Connected to the real 0.5.16 desktop renderer.');
           let installer;
           try {
             const banner=await poll(()=>first.evalJS(`${notice}?.hidden===false && document.querySelector("#desktop-update-notice-text")?.textContent`),'Startup update banner');
@@ -225,6 +258,8 @@ jobs:
             await first.evalJS('document.querySelector("#download-desktop-update").click()');
             await automate('save',installer);
             await poll(async()=>/Installer verified and saved/.test(await first.evalJS(status)),'In-app installer download',120000);
+            const defaultInstaller=join(process.env.USERPROFILE,'Downloads',release.name);
+            try {await fs.access(installer);} catch {installer=defaultInstaller;}
             const saved=await fs.readFile(installer);
             assert.equal(saved.length,release.bytes);
             assert.equal(createHash('sha256').update(saved).digest('hex'),release.sha256);
