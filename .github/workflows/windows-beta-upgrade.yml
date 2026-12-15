@@ -1,0 +1,157 @@
+name: Windows beta upgrade 0.5.16 to 0.5.17
+on:
+  push:
+    branches: [qa/windows-beta-upgrade]
+    paths: [.github/workflows/windows-beta-upgrade.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  upgrade:
+    name: Windows ${{ matrix.arch }} upgrade
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            arch: x64
+            asset: Windows.x64.Setup.exe
+            old_sha: 84e1862e7612daaea1eb48fbfcc8f14a6861367ebffc7b0cfe5e27e2bd5422af
+          - runner: windows-11-arm
+            arch: arm64
+            asset: Windows.arm64.Setup.exe
+            old_sha: 0de2deb867f15e1fb83f53fdc16246c0ebdf230d3596865598ed6d1ef0e169a3
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          architecture: ${{ matrix.arch }}
+      - name: Install 0.5.16, verify the startup notice, and install and open 0.5.17
+        shell: pwsh
+        env:
+          TEST_ARCH: ${{ matrix.arch }}
+          OLD_ASSET: ${{ matrix.asset }}
+          OLD_SHA: ${{ matrix.old_sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $testDir = Join-Path $env:RUNNER_TEMP 'artist-drop-qa'
+          New-Item -ItemType Directory -Force $testDir | Out-Null
+          $env:ARTIST_DROP_BETA_DATA = Join-Path $testDir 'music'
+          $old = Join-Path $testDir 'Artist-Drop-0.5.16.exe'
+          $url = 'https://github.com/pearson3768-dotcom/artist-drop-downloads/releases/download/v0.5.16/Artist.Drop.Beta.0.5.16.-.' + $env:OLD_ASSET
+          Invoke-WebRequest -Uri $url -OutFile $old
+          if ((Get-FileHash $old -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:OLD_SHA) { throw '0.5.16 installer checksum does not match.' }
+          $setup = Start-Process -FilePath $old -ArgumentList '/S' -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "0.5.16 Setup exited with $($setup.ExitCode)." }
+          $script = Join-Path $testDir 'upgrade.mjs'
+          @'
+          import assert from 'node:assert/strict';
+          import {spawn, execFileSync} from 'node:child_process';
+          import {once} from 'node:events';
+          import fs from 'node:fs/promises';
+          import {join} from 'node:path';
+          import {setTimeout as sleep} from 'node:timers/promises';
+          import {pathToFileURL} from 'node:url';
+          const {TEST_ARCH:arch, LOCALAPPDATA:local, RUNNER_TEMP:temp} = process.env;
+          assert.equal(process.platform,'win32');
+          assert.equal(process.arch,arch);
+          const host='https://artist-drop-cloud.onrender.com';
+          const app=join(local,'Programs','Artist Drop','Artist Drop.exe');
+          const resources=join(local,'Programs','Artist Drop','resources','app');
+          const debugPort=49217;
+          const notice='document.querySelector("#desktop-update-notice")';
+          const status='document.querySelector("#desktop-update-status")?.textContent||""';
+          const registry='HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Artist Drop';
+          async function installed(version) {
+            const meta=JSON.parse(await fs.readFile(join(resources,'package.json'),'utf8'));
+            assert.equal(meta.version,version);
+            assert.ok(execFileSync('reg.exe',['query',registry,'/v','DisplayVersion'],{encoding:'utf8'}).includes(version));
+            const binary=await fs.open(app,'r');
+            try {
+              const dos=Buffer.alloc(64),pe=Buffer.alloc(6);
+              await binary.read(dos,0,dos.length,0);
+              await binary.read(pe,0,pe.length,dos.readUInt32LE(0x3c));
+              assert.equal(pe.readUInt32LE(0),0x4550);
+              assert.equal(pe.readUInt16LE(4),arch==='arm64'?0xaa64:0x8664);
+            } finally {await binary.close();}
+          }
+          async function poll(read,label,ms=75000) {
+            const until=Date.now()+ms;
+            let last;
+            while(Date.now()<until) {
+              try {const value=await read();if(value)return value;} catch(error){last=error;}
+              await sleep(400);
+            }
+            throw new Error(label+' timed out'+(last?' ('+last.message+')':''));
+          }
+          async function launch() {
+            const child=spawn(app,[`--remote-debugging-port=${debugPort}`,'--remote-debugging-address=127.0.0.1'],{stdio:'ignore'});
+            await once(child,'spawn');
+            const target=await poll(async()=>{
+              if(child.exitCode!==null)throw new Error('Artist Drop exited with '+child.exitCode);
+              const r=await fetch(`http://127.0.0.1:${debugPort}/json/list`,{signal:AbortSignal.timeout(2000)});
+              return (await r.json()).find(t=>t.url==='http://127.0.0.1:47822/');
+            },'Desktop window');
+            const ws=new WebSocket(target.webSocketDebuggerUrl);
+            await once(ws,'open');
+            let id=0;
+            async function evalJS(expression) {
+              const msgId=++id;
+              return new Promise((resolve,reject)=>{
+                function receive(event){
+                  const message=JSON.parse(event.data);
+                  if(message.id!==msgId)return;
+                  cleanup();
+                  if(message.error||message.result?.exceptionDetails)reject(new Error(JSON.stringify(message.error??message.result.exceptionDetails)));
+                  else resolve(message.result.result.value);
+                }
+                function cleanup(){clearTimeout(timer);ws.removeEventListener('message',receive);}
+                const timer=setTimeout(()=>{cleanup();reject(new Error('Renderer command timed out'));},5000);
+                ws.addEventListener('message',receive);
+                ws.send(JSON.stringify({id:msgId,method:'Runtime.evaluate',params:{expression,returnByValue:true}}));
+              });
+            }
+            return {child,ws,evalJS};
+          }
+          async function stop(session) {
+            session.ws.close();
+            if(session.child.exitCode!==null)return;
+            execFileSync('taskkill.exe',['/PID',String(session.child.pid),'/T','/F'],{stdio:'pipe'});
+            await poll(()=>session.child.exitCode!==null,'Application shutdown',15000);
+          }
+          await installed('0.5.16');
+          const guest=await fetch(host+'/dj/status');
+          assert.equal(guest.status,401,'Hosted DJ access must still require an invite');
+          await guest.body?.cancel();
+          const first=await launch();
+          let installer;
+          try {
+            const banner=await poll(()=>first.evalJS(`${notice}?.hidden===false && document.querySelector("#desktop-update-notice-text")?.textContent`),'Startup update banner');
+            assert.equal(banner,'Artist Drop 0.5.17 is available.');
+            await first.evalJS('document.querySelector("#view-desktop-update").click()');
+            assert.equal(await first.evalJS('document.activeElement?.id'),'download-desktop-update');
+            assert.equal(await first.evalJS('document.querySelector("#download-desktop-update").hidden'),false);
+            console.log('0.5.16 startup banner and View update passed on Windows '+arch);
+            const {checkDesktopUpdate,downloadDesktopUpdate}=await import(pathToFileURL(join(resources,'src','desktop-updates.mjs')));
+            const publicKey=await fs.readFile(join(resources,'update-public.pem'));
+            const release=await checkDesktopUpdate({host,version:'0.5.16',platform:'win32-'+arch,publicKey});
+            assert.equal(release?.version,'0.5.17');
+            installer=join(temp,'artist-drop-qa',release.name);
+            await downloadDesktopUpdate(release,installer);
+            console.log('The packaged updater downloaded and verified '+release.name);
+          } finally {await stop(first);}
+          const setup=spawn(installer,['/S'],{stdio:'ignore'});
+          const [code]=await once(setup,'exit');
+          assert.equal(code,0,'0.5.17 Setup must complete successfully');
+          await installed('0.5.17');
+          const updated=await launch();
+          try {
+            await poll(async()=>await updated.evalJS(status)==='Artist Drop 0.5.17 is up to date.','0.5.17 update status');
+            assert.equal(await updated.evalJS(`${notice}.hidden`),true);
+            console.log('0.5.17 Setup installed and the desktop opened successfully on Windows '+arch);
+          } finally {await stop(updated);}
+          '@ | Set-Content -LiteralPath $script -Encoding utf8
+          node $script
+          if ($LASTEXITCODE -ne 0) { throw "Windows upgrade check failed ($LASTEXITCODE)." }
